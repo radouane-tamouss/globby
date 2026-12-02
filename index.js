@@ -24,6 +24,7 @@ import {
 	convertIgnorePatternsForIgnoreFileSearch,
 	findGitRoot,
 	findGitRootSync,
+	wrapFsToSkipIgnoredDirectories,
 } from './utilities.js';
 
 const assertPatternsInput = patterns => {
@@ -237,12 +238,22 @@ const buildIgnoreFilterResult = ({options, cwd, ignoreResult: {rules, matcher}, 
 	const finalPredicate = combinePredicate(matcher, globalMatcher);
 
 	// Patterns fast-glob can use to skip ignored directories while traversing. The predicate below stays authoritative, so this only ever needs to be safe, never exhaustive. They are returned separately from `options.ignore` so they skip directory expansion and the parent-directory adjustment, which would rebase them outside the scope their ignore files govern.
+	// Directory-only rules are emitted with a trailing slash so a same-named file is not matched; readdir wrapping below still prevents entering those directories.
 	const pruneIgnorePatterns = convertPatternsForFastGlob(rules, matcher, cwd);
 
+	const wrappedFs = wrapFsToSkipIgnoredDirectories(
+		options.fs,
+		typeof finalPredicate === 'function'
+			? absoluteDirectoryPath => finalPredicate(`${absoluteDirectoryPath}${nodePath.sep}`)
+			: undefined,
+	);
+
+	const nextOptions = wrappedFs === options.fs ? options : {...options, fs: wrappedFs};
+
 	return {
-		options,
+		options: nextOptions,
 		pruneIgnorePatterns,
-		filter: createFilter(finalPredicate, cwd, options.fs),
+		filter: createFilter(finalPredicate, cwd, nextOptions.fs),
 	};
 };
 

@@ -117,19 +117,20 @@ export const promisifyFsMethod = (object, methodName) => {
 	return promisify(method.bind(object));
 };
 
-export const normalizeDirectoryPatternForFastGlob = pattern => {
+export const normalizeDirectoryPatternForFastGlob = (pattern, {preserveDirectoryOnly = false} = {}) => {
 	if (!pattern.endsWith('/')) {
 		return pattern;
 	}
 
 	const trimmedPattern = pattern.replace(/\/+$/u, '');
 	if (!trimmedPattern) {
-		return '/**';
+		// `/**` also matches the root path itself; keep a trailing slash when directory-only.
+		return preserveDirectoryOnly ? '/' : '/**';
 	}
 
 	// Special case for '**/' to avoid producing '**/**/**'
 	if (trimmedPattern === '**') {
-		return '**/**';
+		return preserveDirectoryOnly ? '**/' : '**/**';
 	}
 
 	const hasLeadingSlash = trimmedPattern.startsWith('/');
@@ -138,7 +139,78 @@ export const normalizeDirectoryPatternForFastGlob = pattern => {
 	const needsRecursivePrefix = !hasLeadingSlash && !hasInnerSlash && !trimmedPattern.startsWith('**/');
 	const recursivePrefix = needsRecursivePrefix ? '**/' : '';
 
+	// Prefer a trailing slash when the pattern must stay directory-only: micromatch treats
+	// `foo/**` as matching `foo` itself, which would drop a regular file that shares a
+	// directory-only gitignore name like `build/` (https://github.com/sindresorhus/globby/issues/282).
+	// fast-glob's entry filter retries directories with a trailing slash, so `foo/` still
+	// excludes the directory without matching the file.
+	if (preserveDirectoryOnly) {
+		return `${recursivePrefix}${trimmedPattern}/`;
+	}
+
 	return `${recursivePrefix}${trimmedPattern}/**`;
+};
+
+/**
+Wrap an `fs` adapter so `readdir` / `readdirSync` omit directories that `isDirectoryIgnored` reports.
+
+Used with directory-only prune patterns that keep a trailing slash (and therefore do not match the
+bare directory path in fast-glob's deep filter). Filtering at readdir time restores the "never read
+an ignored directory" guarantee without also dropping a same-named regular file.
+
+@param {object | undefined} fsImplementation - Optional fast-glob `fs` adapter.
+@param {((absoluteDirectoryPath: string) => boolean) | undefined} isDirectoryIgnored - Absolute directory path predicate.
+@returns {object | undefined} Wrapped adapter, the original value, or undefined.
+*/
+export const wrapFsToSkipIgnoredDirectories = (fsImplementation, isDirectoryIgnored) => {
+	if (typeof isDirectoryIgnored !== 'function') {
+		return fsImplementation;
+	}
+
+	const base = {
+		lstat: fs.lstat,
+		lstatSync: fs.lstatSync,
+		stat: fs.stat,
+		statSync: fs.statSync,
+		readdir: fs.readdir,
+		readdirSync: fs.readdirSync,
+		...fsImplementation,
+	};
+
+	const filterDirents = (directoryPath, dirents) => dirents.filter(dirent => {
+		if (!dirent.isDirectory()) {
+			return true;
+		}
+
+		return !isDirectoryIgnored(path.join(directoryPath, dirent.name));
+	});
+
+	return {
+		...base,
+		readdirSync(directoryPath, options) {
+			const result = base.readdirSync(directoryPath, options);
+			return options?.withFileTypes ? filterDirents(directoryPath, result) : result;
+		},
+		readdir(directoryPath, options, callback) {
+			if (typeof options === 'function') {
+				callback = options;
+				options = undefined;
+			}
+
+			if (!options?.withFileTypes) {
+				return base.readdir(directoryPath, options, callback);
+			}
+
+			return base.readdir(directoryPath, options, (error, dirents) => {
+				if (error) {
+					callback(error);
+					return;
+				}
+
+				callback(null, filterDirents(directoryPath, dirents));
+			});
+		},
+	};
 };
 
 /**
@@ -460,7 +532,7 @@ Drop the `ignore` patterns that could exclude an ignore file from the search tha
 
 The rest are normally kept unchanged, so that unreadable or unwanted directories are still skipped while searching. Advanced micromatch syntax in the directory portion makes filename comparison unreliable, so optional pruning is disabled for that rare pattern shape. See https://github.com/sindresorhus/globby/pull/259
 
-A pattern that names a directory is safe to keep even when that directory holds an ignore file: nothing inside an excluded directory ends up in the results either. Only the final segment can name the ignore file itself, and a trailing `/**` does not protect it, since fast-glob matches `foo/**` against `foo` as well.
+A pattern that names a directory is safe to keep even when that directory holds an ignore file: nothing inside an excluded directory ends up in the results either. Only the final segment can name the ignore file itself. Directory prune patterns for the main glob keep a trailing slash (directory-only) rather than appending `/**`, because fast-glob matches `foo/**` against `foo` as well and would otherwise drop a same-named file.
 
 @param {string[]} ignorePatterns - The `ignore` option, as an array.
 @param {string[]} searchPatterns - The patterns the ignore files are searched with.
@@ -500,7 +572,7 @@ export const convertIgnorePatternsForIgnoreFileSearch = (ignorePatterns, searchP
 };
 
 // Compute the prune pattern for a single rule, or undefined when the rule cannot be skipped safely. The returned object also carries the guard name (if any) whose skipping relies on the rule set being complete.
-const getRulePrune = ({pattern, directory}, {cwd, matcher, hasNegations, canSkipAtAnyDepth, canMatchIgnoreFile, gitignoreOnlySearch}) => {
+const getRulePrune = ({pattern, directory}, {cwd, matcher, hasNegations, canSkipAtAnyDepth, canMatchIgnoreFile, gitignoreOnlySearch, preserveDirectoryOnly}) => {
 	if (isNegativePattern(pattern)) {
 		return undefined;
 	}
@@ -528,7 +600,7 @@ const getRulePrune = ({pattern, directory}, {cwd, matcher, hasNegations, canSkip
 
 	// The leading slash stops the normalizer from prefixing `**/`; the passed value already encodes the depth, and an extra `**/` would un-anchor an anchored rule.
 	const toFastGlob = value =>
-		normalizeDirectoryPatternForFastGlob(`/${value}${isDirectoryPattern ? '/' : ''}`).replace(/^\//u, '');
+		normalizeDirectoryPatternForFastGlob(`/${value}${isDirectoryPattern ? '/' : ''}`, {preserveDirectoryOnly: preserveDirectoryOnly && isDirectoryPattern}).replace(/^\//u, '');
 
 	// No separator: matches at any depth below the ignore file that declared it.
 	if (!body.includes('/') && canSkipAtAnyDepth(body)) {
@@ -590,9 +662,10 @@ negations that could name one of them; see `negationsCouldRescue`.
 @param {Object} [options] - Options.
 @param {boolean} [options.gitignoreOnlySearch] - Whether the rule set can only grow through nested `.gitignore` files.
 @param {boolean} [options.searchesForGitignoreFiles] - Whether the search includes `.gitignore` files.
+@param {boolean} [options.preserveDirectoryOnly] - Keep directory rules as trailing-slash patterns so same-named files are not matched.
 @returns {{patterns: string[], guardNames: string[]}} Patterns safe to pass to fast-glob, and the names their safety depends on.
 */
-export const buildPrunePatternsAndGuards = (rules, matcher, cwd, {gitignoreOnlySearch = false, searchesForGitignoreFiles = false} = {}) => {
+export const buildPrunePatternsAndGuards = (rules, matcher, cwd, {gitignoreOnlySearch = false, searchesForGitignoreFiles = false, preserveDirectoryOnly = false} = {}) => {
 	if (!matcher || !cwd || !rules || rules.length === 0) {
 		return {patterns: [], guardNames: []};
 	}
@@ -606,6 +679,7 @@ export const buildPrunePatternsAndGuards = (rules, matcher, cwd, {gitignoreOnlyS
 		canSkipAtAnyDepth: pattern => !negationNames.some(name => couldNameTheSamePath(pattern, name)),
 		canMatchIgnoreFile: pattern => searchesForGitignoreFiles && couldNameTheSamePath(pattern, '.gitignore'),
 		gitignoreOnlySearch,
+		preserveDirectoryOnly,
 	};
 
 	const patterns = [];
@@ -626,4 +700,6 @@ export const buildPrunePatternsAndGuards = (rules, matcher, cwd, {gitignoreOnlyS
 	return {patterns, guardNames};
 };
 
-export const convertPatternsForFastGlob = (rules, matcher, cwd) => buildPrunePatternsAndGuards(rules, matcher, cwd).patterns;
+// Main-glob prune patterns keep directory-only trailing slashes so a rule like `build/` cannot
+// drop a regular file named `build`. Ignore-file search still uses the default `/**` form.
+export const convertPatternsForFastGlob = (rules, matcher, cwd) => buildPrunePatternsAndGuards(rules, matcher, cwd, {preserveDirectoryOnly: true}).patterns;

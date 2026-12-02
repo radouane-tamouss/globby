@@ -189,6 +189,12 @@ test('normalizeDirectoryPatternForFastGlob handles recursive directory patterns'
 	t.is(normalizeDirectoryPatternForFastGlob('**/'), '**/**', '**/ should normalize to **/** not **/**/**');
 	t.is(normalizeDirectoryPatternForFastGlob('/'), '/**', '/ should normalize to /**');
 	t.is(normalizeDirectoryPatternForFastGlob(''), '', 'empty string should remain empty');
+
+	// Directory-only form keeps the trailing slash so micromatch does not match a same-named file.
+	t.is(normalizeDirectoryPatternForFastGlob('build/', {preserveDirectoryOnly: true}), '**/build/');
+	t.is(normalizeDirectoryPatternForFastGlob('/dist/', {preserveDirectoryOnly: true}), '/dist/');
+	t.is(normalizeDirectoryPatternForFastGlob('**/', {preserveDirectoryOnly: true}), '**/');
+	t.is(normalizeDirectoryPatternForFastGlob('/', {preserveDirectoryOnly: true}), '/');
 });
 
 test('normalizeAbsolutePatternToRelative strips leading slash for anchored globs', t => {

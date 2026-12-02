@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'ava';
 import {temporaryDirectory} from 'tempy';
-import {globby, globbySync, globbyStream} from '../index.js';
+import {
+	globby,
+	globbySync,
+	globbyStream,
+	isGitIgnoredSync,
+} from '../index.js';
 
 // Git must see exactly what globby sees: only the repository's own ignore files.
 // Neutralize system/global config and the default user ignore file so the oracle is
@@ -83,6 +88,30 @@ const matchesGit = test.macro({
 test('ignored directory, with an unrelated negation present', matchesGit, {
 	gitignore: 'build/\n*.log\n!keep.log\n',
 	files: ['app.js', 'keep.log', 'debug.log', 'build/out.js', 'build/nested/deep.js'],
+});
+
+// A directory-only rule (`build/`) must not drop a regular file named `build`.
+// Prune patterns used to use `**/build/**`, which micromatch also matches against `build`.
+// Repro: https://github.com/sindresorhus/globby/issues/282
+test('directory-only rule does not ignore a same-named file', matchesGit, {
+	gitignore: 'build/\n',
+	files: ['app.js', 'build', 'src/build/out.js'],
+});
+
+test('directory-only gitignore rule keeps same-named file (issue #282)', t => {
+	const cwd = createRepository({
+		gitignore: 'build/\n',
+		files: ['build', 'src/build/out.js'],
+	});
+
+	const files = globbySync('**', {
+		cwd,
+		gitignore: true,
+		dot: true,
+		ignore: ['.git/**'],
+	});
+	t.deepEqual(files.sort(), ['.gitignore', 'build']);
+	t.false(isGitIgnoredSync({cwd})('build'));
 });
 
 test('negation cannot re-include beneath an ignored directory', matchesGit, {
